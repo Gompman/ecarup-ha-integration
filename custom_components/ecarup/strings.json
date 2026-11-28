@@ -1,17 +1,17 @@
 {
   "entity": {
     "sensor": {
-      "energy_total": {
-        "name": "Energie gesamt"
+      "monthly_energy": {
+        "name": "Energie diesen Monat"
       },
-      "revenue_total": {
-        "name": "Gesamteinnahmen"
+      "monthly_earnings": {
+        "name": "Einnahmen diesen Monat"
       },
-      "last_charging": {
-        "name": "Letzte Ladung"
+      "last_charging_energy": {
+        "name": "Letzte Ladung Energie"
       },
-      "connector_status": {
-        "name": "{connector} Status"
+      "last_charging_earnings": {
+        "name": "Einnahmen letzte Ladung"
       }
     }
   },

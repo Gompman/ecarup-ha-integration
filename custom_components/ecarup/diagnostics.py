@@ -98,7 +98,7 @@ def _diagnostic_station_data(stations: dict[str, dict[str, Any]]) -> dict[str, A
                 for key, value in data["station"].items()
                 if key not in {"latitude", "longitude"}
             },
-            "active": data["active"],
+            "active": data.get("active", {}),
             "history_count": len(data["history"]),
             "history_has_more": data["history_has_more"],
             "history_backfill_complete": data["history_backfill_complete"],

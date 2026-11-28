@@ -28,25 +28,12 @@ _LOGGER = logging.getLogger(__name__)
 
 
 def _sanitize_history_item(item: dict) -> dict:
-    """Drop driver identity and signed payload before persisting history locally."""
-    station = item.get("station") or {}
-    signed_transaction = item.get("signedTransaction") or {}
+    """Persist only the fields needed to calculate requested sensors."""
     return {
         "id": item.get("id"),
-        "station": {
-            "id": station.get("id"),
-            "name": station.get("name"),
-            "connectorNumber": station.get("connectorNumber"),
-            "ownerId": station.get("ownerId"),
-            "priceInformation": station.get("priceInformation"),
-        },
         "startTime": item.get("startTime"),
-        "durationS": item.get("durationS"),
         "consumptionKwh": item.get("consumptionKwh"),
-        "driverCosts": item.get("driverCosts"),
         "stationOwnerEarnings": item.get("stationOwnerEarnings"),
-        "signedTransaction": {"format": signed_transaction.get("format")},
-        "provider": item.get("provider"),
     }
 
 
@@ -64,12 +51,7 @@ type ECarUpConfigEntry = ConfigEntry[ECarUpRuntimeData]
 async def _async_get_active_chargings(
     api: ECarUpApi, station_id: str, connectors: list[dict]
 ) -> tuple[dict[str, dict], set[str]]:
-    """Probe the active-charging endpoint for each known connector ID.
-
-    The `/v1/stations` example does not include connector state, so state-based
-    filtering can silently hide active sessions. A 404 from this endpoint means
-    no active session for that connector.
-    """
+    """Probe the optional active-session endpoint for each known connector."""
     active: dict[str, dict] = {}
     unavailable: set[str] = set()
     for connector in connectors:
@@ -81,8 +63,6 @@ async def _async_get_active_chargings(
         except ECarUpAuthError:
             raise
         except ECarUpApiError as err:
-            # Keep station and connector state available when this optional
-            # detail endpoint is temporarily unavailable.
             _LOGGER.debug(
                 "Unable to fetch active charging details for station %s connector %s: %s",
                 station_id,
@@ -97,7 +77,7 @@ async def _async_get_active_chargings(
 
 
 class ECarUpCoordinator(DataUpdateCoordinator[dict[str, dict]]):
-    """Fetch stations, history, and currently active sessions."""
+    """Fetch stations and charging history."""
 
     def __init__(
         self,
@@ -122,7 +102,9 @@ class ECarUpCoordinator(DataUpdateCoordinator[dict[str, dict]]):
     async def _async_update_history(self, station_id: str) -> dict:
         """Continue a bounded initial backfill or fetch just the newest delta."""
         cached = self._history_cache.get(station_id, {})
-        histories = list(cached.get("histories", []))
+        histories = [
+            _sanitize_history_item(item) for item in cached.get("histories", [])
+        ]
         known_ids = {str(item.get("id")) for item in histories if item.get("id")}
         cursor = cached.get("cursor")
         pages_fetched = int(cached.get("pages_fetched", 0))
@@ -130,9 +112,10 @@ class ECarUpCoordinator(DataUpdateCoordinator[dict[str, dict]]):
         truncated = bool(cached.get("truncated", False))
 
         if backfill_complete:
-            new_histories, truncated = await self.api.async_get_history_delta(
+            new_histories, delta_truncated = await self.api.async_get_history_delta(
                 station_id, known_ids
             )
+            truncated = truncated or delta_truncated
             for item in new_histories:
                 item_id = item.get("id")
                 if item_id is None or str(item_id) not in known_ids:

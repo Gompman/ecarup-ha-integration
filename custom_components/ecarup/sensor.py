@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 
 from homeassistant.components.sensor import (
@@ -15,6 +16,7 @@ from homeassistant.core import callback
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity import Entity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.util import dt as dt_util
 
 from . import ECarUpConfigEntry, ECarUpCoordinator
 from .const import DOMAIN
@@ -49,9 +51,10 @@ def _build_entities(coordinator: ECarUpCoordinator) -> list[Entity]:
         station = data["station"]
         entities.extend(
             [
-                ECarUpEnergySensor(coordinator, station_id, station),
-                ECarUpRevenueSensor(coordinator, station_id, station),
-                ECarUpLastChargingSensor(coordinator, station_id, station),
+                ECarUpMonthlyEnergySensor(coordinator, station_id, station),
+                ECarUpMonthlyEarningsSensor(coordinator, station_id, station),
+                ECarUpLastChargingEnergySensor(coordinator, station_id, station),
+                ECarUpLastChargingEarningsSensor(coordinator, station_id, station),
             ]
         )
         for connector in station.get("connectors", []):
@@ -89,154 +92,135 @@ class ECarUpStationEntity(CoordinatorEntity[ECarUpCoordinator], SensorEntity):
         return super().available and self.station_id in self.coordinator.data
 
 
-class ECarUpEnergySensor(ECarUpStationEntity):
-    """Sum the import energy counters of all station connectors."""
+class ECarUpMonthlyEnergySensor(ECarUpStationEntity):
+    """Energy delivered during the current local calendar month."""
 
-    entity_description = SensorEntityDescription(
-        key="energy_total",
-        translation_key="energy_total",
-        device_class=SensorDeviceClass.ENERGY,
-        state_class=SensorStateClass.TOTAL,
-        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-        suggested_display_precision=2,
-    )
+    _attr_translation_key = "monthly_energy"
     _attr_native_unit_of_measurement = UnitOfEnergy.KILO_WATT_HOUR
     _attr_device_class = SensorDeviceClass.ENERGY
+    _attr_state_class = SensorStateClass.TOTAL
+    _attr_suggested_display_precision = 2
+
+    @property
+    def unique_id(self) -> str:
+        return f"{self.station_id}_monthly_energy"
+
+    @property
+    def native_value(self) -> float | None:
+        station_data = self.coordinator.data[self.station_id]
+        if not _history_is_complete(station_data):
+            return None
+        current_month = _current_month_history(station_data["history"], dt_util.now())
+        if any(item.get("consumptionKwh") is None for item in current_month):
+            return None
+        return _monthly_energy_kwh(station_data["history"], dt_util.now())
+
+    @property
+    def last_reset(self) -> datetime:
+        return _month_start(dt_util.now())
+
+
+class ECarUpMonthlyEarningsSensor(ECarUpStationEntity):
+    """Station-owner earnings for sessions started during the current month."""
+
+    _attr_translation_key = "monthly_earnings"
+    _attr_device_class = SensorDeviceClass.MONETARY
     _attr_state_class = SensorStateClass.TOTAL
 
     @property
     def unique_id(self) -> str:
-        return f"{self.station_id}_energy_total"
+        return f"{self.station_id}_monthly_earnings"
 
     @property
-    def native_value(self) -> float | None:
+    def _earnings_by_currency(self) -> dict[str, float] | None:
         station_data = self.coordinator.data[self.station_id]
-        connectors = station_data["station"].get("connectors", [])
-        return _station_total_energy_kwh(connectors, station_data["history"])
-
-    @property
-    def extra_state_attributes(self) -> dict[str, Any]:
-        station_data = self.coordinator.data[self.station_id]
-        connectors = station_data["station"].get("connectors", [])
-        meter_total = _sum_import_energy_kwh(connectors)
-        history_total = _sum_history_energy_kwh(station_data["history"])
-        source = _energy_source(meter_total, history_total)
-        return {
-            "station_id": self.station_id,
-            "serial_number": station_data["station"].get("serialnumber"),
-            "connector_count": len(connectors),
-            "energy_source": source,
-            "connector_energy_total_kwh": meter_total,
-            "history_energy_total_kwh": history_total,
-            "history_entries": len(station_data["history"]),
-            "station_groups": station_data["station"].get("stationGroups", []),
-            "history_truncated": station_data.get("history_has_more", False),
-            "history_backfill_complete": station_data.get(
-                "history_backfill_complete", False
-            ),
-            "total_is_lower_bound": station_data.get("history_has_more", False)
-            and source == "charging_history",
-            "connector_energy_wh": {
-                connector.get("name") or connector.get("id"): connector.get(
-                    "activeEnergyImport"
-                )
-                for connector in connectors
-            },
-            "active_power_kw": _sum_active_power_kw(connectors),
-        }
-
-
-class ECarUpRevenueSensor(ECarUpStationEntity):
-    """Sum station-owner earnings from all charging-history pages."""
-
-    _attr_translation_key = "revenue_total"
-
-    @property
-    def unique_id(self) -> str:
-        return f"{self.station_id}_revenue_total"
-
-    @property
-    def _earnings_by_currency(self) -> dict[str, float]:
-        return _sum_owner_earnings(self.coordinator.data[self.station_id]["history"])
+        if not _history_is_complete(station_data):
+            return None
+        monthly_earnings = _monthly_station_earnings(
+            station_data["history"], dt_util.now()
+        )
+        if monthly_earnings is None:
+            return None
+        if monthly_earnings:
+            return monthly_earnings
+        all_earnings = _sum_station_owner_earnings(station_data["history"])
+        currencies = set(all_earnings)
+        if len(currencies) != 1:
+            return None
+        return {next(iter(currencies)): 0.0}
 
     @property
     def native_unit_of_measurement(self) -> str | None:
         currencies = self._earnings_by_currency
+        if currencies is None:
+            return None
         return next(iter(currencies)) if len(currencies) == 1 else None
-
-    @property
-    def device_class(self) -> SensorDeviceClass | None:
-        if len(self._earnings_by_currency) == 1:
-            return SensorDeviceClass.MONETARY
-        return None
 
     @property
     def native_value(self) -> float | None:
         currencies = self._earnings_by_currency
+        if currencies is None:
+            return None
         if len(currencies) != 1:
             return None
         return next(iter(currencies.values()))
 
     @property
-    def extra_state_attributes(self) -> dict[str, Any]:
-        return {
-            "earnings_by_currency": self._earnings_by_currency,
-            "charging_count": len(self.coordinator.data[self.station_id]["history"]),
-            "note": "Sum of station-owner energy, time, and penalty earnings in API history",
-        }
+    def last_reset(self) -> datetime:
+        return _month_start(dt_util.now())
 
 
-class ECarUpLastChargingSensor(ECarUpStationEntity):
-    """Expose the newest charging session's energy and details."""
+class ECarUpLastChargingEnergySensor(ECarUpStationEntity):
+    """Energy used in the latest charging session."""
 
-    _attr_translation_key = "last_charging"
+    _attr_translation_key = "last_charging_energy"
     _attr_native_unit_of_measurement = UnitOfEnergy.KILO_WATT_HOUR
+    _attr_device_class = SensorDeviceClass.ENERGY
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_suggested_display_precision = 2
 
     @property
     def unique_id(self) -> str:
-        return f"{self.station_id}_last_charging"
-
-    @property
-    def _latest(self) -> dict[str, Any] | None:
-        histories = self.coordinator.data[self.station_id]["history"]
-        if not histories:
-            return None
-        return max(histories, key=lambda item: item.get("startTime") or "")
+        return f"{self.station_id}_last_charging_energy"
 
     @property
     def native_value(self) -> float | None:
-        latest = self._latest
+        latest = _latest_charging(self.coordinator.data[self.station_id]["history"])
         if latest is None or latest.get("consumptionKwh") is None:
             return None
         return float(latest["consumptionKwh"])
 
-    @property
-    def extra_state_attributes(self) -> dict[str, Any]:
-        latest = self._latest
-        if latest is None:
-            return {"recent_sessions": []}
-        station = latest.get("station") or {}
-        return {
-            "charging_id": latest.get("id"),
-            "start_time": latest.get("startTime"),
-            "duration_s": latest.get("durationS"),
-            "connector_number": station.get("connectorNumber"),
-            "price_information": station.get("priceInformation"),
-            "driver_costs": latest.get("driverCosts"),
-            "station_owner_earnings": latest.get("stationOwnerEarnings"),
-            "provider": latest.get("provider"),
-            "signed_transaction_format": (latest.get("signedTransaction") or {}).get(
-                "format"
-            ),
-            "recent_sessions": [
-                _history_item(item)
-                for item in self.coordinator.data[self.station_id]["history"][:10]
-            ],
-        }
+class ECarUpLastChargingEarningsSensor(ECarUpStationEntity):
+    """Station-owner earnings from the latest charging session."""
 
+    _attr_translation_key = "last_charging_earnings"
+    _attr_device_class = SensorDeviceClass.MONETARY
+
+    @property
+    def unique_id(self) -> str:
+        return f"{self.station_id}_last_charging_earnings"
+
+    @property
+    def _latest_earnings(self) -> dict[str, float]:
+        latest = _latest_charging(self.coordinator.data[self.station_id]["history"])
+        if latest is None:
+            return {}
+        return _sum_station_owner_earnings([latest])
+
+    @property
+    def native_unit_of_measurement(self) -> str | None:
+        currencies = self._latest_earnings
+        return next(iter(currencies)) if len(currencies) == 1 else None
+
+    @property
+    def native_value(self) -> float | None:
+        currencies = self._latest_earnings
+        if len(currencies) != 1:
+            return None
+        return next(iter(currencies.values()))
 
 class ECarUpConnectorStatusSensor(ECarUpStationEntity):
-    """Expose the raw eCarUp connector status as a text sensor."""
+    """Expose the connector's reported status with only useful attributes."""
 
     def __init__(
         self,
@@ -246,186 +230,147 @@ class ECarUpConnectorStatusSensor(ECarUpStationEntity):
         connector: dict[str, Any],
     ) -> None:
         super().__init__(coordinator, station_id, station)
-        self.station_id = station_id
         self.connector_id = str(connector["id"])
-        connector_number = connector.get("number")
-        connector_name = connector.get("name") or (
-            f"Connector {connector_number}" if connector_number is not None else "Connector"
+        number = connector.get("number")
+        name = connector.get("name") or (
+            f"Connector {number}" if number is not None else "Connector"
         )
         self.entity_description = SensorEntityDescription(
             key="connector_status",
             translation_key="connector_status",
         )
-        self._attr_translation_placeholders = {"connector": connector_name}
+        self._attr_translation_placeholders = {"connector": name}
         self._attr_unique_id = f"{station_id}_{self.connector_id}_status"
 
     @property
     def available(self) -> bool:
-        """A removed connector is unavailable until it reappears in the API."""
+        """Unavailable when this connector is absent from the station response."""
         if not super().available:
             return False
         connectors = self.coordinator.data[self.station_id]["station"].get(
             "connectors", []
         )
-        return any(str(item.get("id")) == self.connector_id for item in connectors)
+        return any(
+            str(connector.get("id")) == self.connector_id for connector in connectors
+        )
 
     @property
     def _connector(self) -> dict[str, Any]:
-        connectors = self.coordinator.data[self.station_id]["station"].get("connectors", [])
+        connectors = self.coordinator.data[self.station_id]["station"].get(
+            "connectors", []
+        )
         return next(
             (item for item in connectors if str(item.get("id")) == self.connector_id),
             {},
         )
 
     @property
-    def _charging(self) -> dict[str, Any] | None:
-        return self.coordinator.data[self.station_id]["active"].get(self.connector_id)
-
-    @property
     def native_value(self) -> str | None:
-        """Return API state such as CHARGING or AVAILABLE, without boolean mapping."""
-        return _connector_status(self._connector)
+        """Return the raw eCarUp connector state."""
+        state = self._connector.get("state")
+        return str(state) if state is not None else None
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         connector = self._connector
-        charging = self._charging
-        attributes = _connector_attributes(connector)
-        station_data = self.coordinator.data[self.station_id]
-        if self.connector_id in station_data.get("active_unavailable", set()):
-            attributes["active_session_details_unavailable"] = True
-        if charging is None:
-            return attributes
-        transaction = charging.get("transaction") or {}
-        attributes.update(
-            {
-                "charging_id": charging.get("id"),
-                "charging_status": charging.get("status"),
-                "start_time": charging.get("startTime"),
-                "start_meter_value_wh": charging.get("startMeterValueWh"),
-                "price": charging.get("price"),
-                "transaction_id": transaction.get("transactionId"),
-                "meter_start_wh": transaction.get("meterStartWh"),
-                "meter_active_power_kw": transaction.get("meterActivePowerW"),
-                "meter_register_wh": transaction.get("meterActiveEnergyWh"),
-                "meter_register_kwh": _wh_to_kwh(
-                    transaction.get("meterActiveEnergyWh")
-                ),
-                "soc_percent": transaction.get("socPercent"),
-            }
+        attributes = {
+            "connector_number": connector.get("number"),
+            # Live responses report activePowerTotal in kW despite docs saying W.
+            "active_power_kw": connector.get("activePowerTotal"),
+        }
+        charging = self.coordinator.data[self.station_id].get("active", {}).get(
+            self.connector_id
         )
-        return attributes
+        if charging is not None and charging.get("status") is not None:
+            attributes["charging_status"] = charging["status"]
+        if self.connector_id in self.coordinator.data[self.station_id].get(
+            "active_unavailable", set()
+        ):
+            attributes["active_session_details_unavailable"] = True
+        return {key: value for key, value in attributes.items() if value is not None}
 
 
-def _connector_status(connector: dict[str, Any]) -> str | None:
-    """Get the connector state without converting it to a binary value."""
-    status = connector.get("state")
-    return str(status) if status is not None else None
-
-
-def _history_item(item: dict[str, Any]) -> dict[str, Any]:
-    """Return useful recent-history fields without driver or signed payload data."""
-    station = item.get("station") or {}
-    return {
-        "id": item.get("id"),
-        "station_name": station.get("name"),
-        "connector_number": station.get("connectorNumber"),
-        "start_time": item.get("startTime"),
-        "duration_s": item.get("durationS"),
-        "consumption_kwh": item.get("consumptionKwh"),
-        "price_information": station.get("priceInformation"),
-        "driver_costs": item.get("driverCosts"),
-        "station_owner_earnings": item.get("stationOwnerEarnings"),
-        "provider": item.get("provider"),
-        "signed_transaction_format": (item.get("signedTransaction") or {}).get("format"),
-    }
-
-
-def _connector_attributes(connector: dict[str, Any]) -> dict[str, Any]:
-    """Expose useful connector details without creating extra entities."""
-    attributes = {
-        # eCarUp documents this as W, but live examples report 1.805 for a
-        # connector whose maximum power is 1800 W, so the value is in kW.
-        "active_power_kw": connector.get("activePowerTotal"),
-        "connector_number": connector.get("number"),
-        "plug_type": connector.get("plugtype"),
-        "max_power_w": connector.get("maxpower"),
-        "access_type": (connector.get("access") or {}).get("type"),
-    }
-    description = connector.get("description")
-    if description:
-        attributes["description"] = description
-    return {key: value for key, value in attributes.items() if value is not None}
-
-
-def _sum_active_power_kw(connectors: list[dict[str, Any]]) -> float | None:
-    """Sum reported connector power without turning missing readings into zero."""
-    readings = [
-        float(connector["activePowerTotal"])
-        for connector in connectors
-        if connector.get("activePowerTotal") is not None
-    ]
-    if not readings:
-        return None
-    return round(sum(readings), 3)
-
-
-def _wh_to_kwh(value: Any) -> float | None:
-    """Convert a watt-hour value to kWh."""
-    if value is None:
-        return None
-    return round(float(value) / 1000, 3)
-
-
-def _sum_import_energy_kwh(connectors: list[dict[str, Any]]) -> float | None:
-    """Convert connector import counters from Wh, only when all are available."""
-    if not connectors:
-        return None
-    readings = [
-        float(connector["activeEnergyImport"])
-        for connector in connectors
-        if connector.get("activeEnergyImport") is not None
-    ]
-    if len(readings) != len(connectors):
-        return None
-    return round(sum(readings) / 1000, 3)
-
-
-def _sum_history_energy_kwh(histories: list[dict[str, Any]]) -> float | None:
-    """Sum delivered charging-session energy as a fallback for missing meters."""
-    if not histories:
-        return 0.0
-    readings = [
-        float(item["consumptionKwh"])
+def _latest_charging(histories: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Return the newest session with a parseable start time."""
+    dated_histories = [
+        (dt_util.parse_datetime(item.get("startTime") or ""), item)
         for item in histories
-        if item.get("consumptionKwh") is not None
     ]
-    if not readings:
+    dated_histories = [(start, item) for start, item in dated_histories if start]
+    if not dated_histories:
         return None
-    return round(sum(readings), 3)
+    return max(
+        dated_histories, key=lambda dated_item: dt_util.as_utc(dated_item[0])
+    )[1]
 
 
-def _station_total_energy_kwh(
-    connectors: list[dict[str, Any]], histories: list[dict[str, Any]]
+def _current_month_history(
+    histories: list[dict[str, Any]], now: datetime
+) -> list[dict[str, Any]]:
+    """Return sessions whose start time falls within the current local month."""
+    local_now = now.astimezone() if now.tzinfo is not None else dt_util.as_local(now)
+    month_start = _month_start(local_now)
+    next_month = (
+        month_start.replace(year=month_start.year + 1, month=1)
+        if month_start.month == 12
+        else month_start.replace(month=month_start.month + 1)
+    )
+    current: list[dict[str, Any]] = []
+    for item in histories:
+        start_time = dt_util.parse_datetime(item.get("startTime") or "")
+        if start_time is None:
+            continue
+        local_start = (
+            start_time.astimezone()
+            if start_time.tzinfo is not None
+            else dt_util.as_local(start_time)
+        )
+        if month_start <= local_start < next_month:
+            current.append(item)
+    return current
+
+
+def _month_start(now: datetime) -> datetime:
+    """Get the start of the current local calendar month."""
+    local_now = now.astimezone() if now.tzinfo is not None else dt_util.as_local(now)
+    return local_now.replace(
+        day=1, hour=0, minute=0, second=0, microsecond=0
+    )
+
+
+def _history_is_complete(station_data: dict[str, Any]) -> bool:
+    """Avoid publishing a misleading monthly subtotal from partial history."""
+    return station_data.get("history_backfill_complete", False) and not station_data.get(
+        "history_has_more", False
+    )
+
+
+def _monthly_energy_kwh(
+    histories: list[dict[str, Any]], now: datetime
 ) -> float | None:
-    """Use the larger complete counter/history total; history fills missing meters."""
-    meter_total = _sum_import_energy_kwh(connectors)
-    history_total = _sum_history_energy_kwh(histories)
-    totals = [value for value in (meter_total, history_total) if value is not None]
-    return max(totals) if totals else None
+    """Sum monthly kWh only when every session has an energy reading."""
+    current = _current_month_history(histories, now)
+    if any(item.get("consumptionKwh") is None for item in current):
+        return None
+    values = [float(item["consumptionKwh"]) for item in current]
+    return round(sum(values), 3)
 
 
-def _energy_source(meter_total: float | None, history_total: float | None) -> str:
-    """Describe the data source currently determining the displayed total."""
-    if meter_total is None and history_total is None:
-        return "unavailable"
-    if history_total is None or (meter_total is not None and meter_total >= history_total):
-        return "connector_meter"
-    return "charging_history"
+def _monthly_station_earnings(
+    histories: list[dict[str, Any]], now: datetime
+) -> dict[str, float] | None:
+    """Sum monthly earnings only when every session has currency information."""
+    current = _current_month_history(histories, now)
+    if any(
+        not (item.get("stationOwnerEarnings") or {}).get("currency")
+        for item in current
+    ):
+        return None
+    return _sum_station_owner_earnings(current)
 
 
-def _sum_owner_earnings(histories: list[dict[str, Any]]) -> dict[str, float]:
-    """Sum history earnings separately by currency to avoid mixing currencies."""
+def _sum_station_owner_earnings(histories: list[dict[str, Any]]) -> dict[str, float]:
+    """Sum station-owner earnings separately by currency."""
     totals: dict[str, float] = {}
     for charging in histories:
         earnings = charging.get("stationOwnerEarnings") or {}

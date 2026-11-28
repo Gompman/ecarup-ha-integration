@@ -1,85 +1,16 @@
 """Small unit tests for integration data conversions."""
 
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 
 from custom_components.ecarup.diagnostics import _diagnostic_station_data
 from custom_components.ecarup.sensor import (
-    _connector_attributes,
-    _energy_source,
-    _history_item,
-    _station_total_energy_kwh,
-    _sum_active_power_kw,
-    _sum_history_energy_kwh,
-    _sum_import_energy_kwh,
-    _sum_owner_earnings,
-    _wh_to_kwh,
+    _history_is_complete,
+    _latest_charging,
+    _monthly_energy_kwh,
+    _sum_station_owner_earnings,
 )
-
-
-def test_wh_to_kwh() -> None:
-    assert _wh_to_kwh(1234) == 1.234
-    assert _wh_to_kwh(None) is None
-
-
-def test_connector_attributes_keep_details_compact_and_live_units_correct() -> None:
-    result = _connector_attributes(
-        {
-            "number": 1,
-            "plugtype": "PLUG_TYPE_TYPE2",
-            "maxpower": 1800,
-            "state": "CHARGING",
-            "activePowerTotal": 1.805,
-            "access": {"type": "PUBLIC", "specialUsers": [{"email": "private"}]},
-        }
-    )
-
-    assert result == {
-        "active_power_kw": 1.805,
-        "connector_number": 1,
-        "plug_type": "PLUG_TYPE_TYPE2",
-        "max_power_w": 1800,
-        "access_type": "PUBLIC",
-    }
-    assert "specialUsers" not in result
-
-
-def test_history_item_does_not_expose_driver_identifier() -> None:
-    item = {
-        "id": "charge-1",
-        "driverIdentifier": "private@example.test",
-        "signedTransaction": {"format": "OCMF", "data": "large-payload"},
-        "station": {"name": "Garage", "connectorNumber": 1},
-        "consumptionKwh": 12.5,
-    }
-
-    result = _history_item(item)
-
-    assert result["station_name"] == "Garage"
-    assert result["consumption_kwh"] == 12.5
-    assert result["signed_transaction_format"] == "OCMF"
-    assert "driverIdentifier" not in result
-    assert "data" not in result
-
-
-def test_sum_import_energy_converts_wh_to_kwh() -> None:
-    connectors = [
-        {"activeEnergyImport": 1500},
-        {"activeEnergyImport": 2250},
-        {"activeEnergyImport": 0},
-    ]
-
-    assert _sum_import_energy_kwh(connectors) == 3.75
-    assert _sum_import_energy_kwh([{"activeEnergyImport": None}]) is None
-    assert _sum_import_energy_kwh(
-        [{"activeEnergyImport": 1500}, {"activeEnergyImport": None}]
-    ) is None
-
-
-def test_sum_active_power_keeps_missing_values_unknown() -> None:
-    assert _sum_active_power_kw([{"activePowerTotal": 1.805}, {"activePowerTotal": 0.2}]) == 2.005
-    assert _sum_active_power_kw([{"activePowerTotal": None}]) is None
-    assert _sum_active_power_kw([]) is None
 
 
 def test_diagnostic_station_data_excludes_coordinates_and_history_payloads() -> None:
@@ -92,7 +23,6 @@ def test_diagnostic_station_data_excludes_coordinates_and_history_payloads() -> 
                     "latitude": 1.0,
                     "longitude": 2.0,
                 },
-                "active": {},
                 "history": [{"driverIdentifier": "private", "id": "charge-1"}],
                 "history_has_more": False,
                 "history_backfill_complete": True,
@@ -106,46 +36,72 @@ def test_diagnostic_station_data_excludes_coordinates_and_history_payloads() -> 
     assert "history" not in result["station-1"]
 
 
-def test_sum_history_energy_kwh() -> None:
-    histories = [
-        {"consumptionKwh": 8.25},
-        {"consumptionKwh": 3.5},
-        {"consumptionKwh": None},
-    ]
-
-    assert _sum_history_energy_kwh(histories) == 11.75
-    assert _sum_history_energy_kwh([{"consumptionKwh": None}]) is None
-    assert _sum_history_energy_kwh([]) == 0
-
-
-def test_station_energy_prefers_meter_and_falls_back_to_history() -> None:
-    histories = [{"consumptionKwh": 4.25}]
-
-    assert _station_total_energy_kwh([{"activeEnergyImport": 12345}], histories) == 12.345
-    assert _station_total_energy_kwh([{"activeEnergyImport": None}], histories) == 4.25
-    assert _station_total_energy_kwh([{"activeEnergyImport": 2000}], histories) == 4.25
-    assert _energy_source(12.345, 4.25) == "connector_meter"
-    assert _energy_source(None, 4.25) == "charging_history"
-    assert _energy_source(None, None) == "unavailable"
-
-
-def test_sum_owner_earnings_by_currency() -> None:
+def test_sum_station_owner_earnings_by_currency() -> None:
     histories = [
         {"stationOwnerEarnings": {"currency": "CHF", "energy": 2.1, "time": 0.5}},
         {"stationOwnerEarnings": {"currency": "CHF", "energy": 3.4, "penalty": 0.1}},
         {"stationOwnerEarnings": {"currency": "EUR", "energy": 4}},
     ]
 
-    assert _sum_owner_earnings(histories) == {"CHF": 6.1, "EUR": 4.0}
+    assert _sum_station_owner_earnings(histories) == {"CHF": 6.1, "EUR": 4.0}
 
 
-def test_example_ecarup_history_response_totals() -> None:
+def test_monthly_energy_uses_start_time_month() -> None:
+    timezone = datetime.now().astimezone().tzinfo
+    now = datetime(2026, 11, 28, 12, tzinfo=timezone)
+    histories = [
+        {
+            "startTime": datetime(2026, 11, 1, 0, tzinfo=timezone).isoformat(),
+            "consumptionKwh": 2.25,
+        },
+        {
+            "startTime": datetime(2026, 10, 31, 23, 30, tzinfo=timezone).isoformat(),
+            "consumptionKwh": 3.5,
+        },
+        {
+            "startTime": datetime(2026, 11, 28, 10, tzinfo=timezone).isoformat(),
+            "consumptionKwh": 1.25,
+        },
+    ]
+
+    assert _monthly_energy_kwh(histories, now) == 3.5
+    assert _latest_charging(histories) == histories[2]
+
+
+def test_monthly_energy_is_unknown_if_a_session_has_no_reading() -> None:
+    now = datetime(2026, 11, 28, 12, tzinfo=UTC)
+    histories = [
+        {"startTime": "2026-11-01T00:00:00Z", "consumptionKwh": 2.25},
+        {"startTime": "2026-11-02T00:00:00Z", "consumptionKwh": None},
+    ]
+
+    assert _monthly_energy_kwh(histories, now) is None
+
+
+def test_owner_earnings_sum_treats_omitted_components_as_zero() -> None:
+    assert _sum_station_owner_earnings(
+        [{"stationOwnerEarnings": {"currency": "EUR", "energy": 2.75}}]
+    ) == {"EUR": 2.75}
+
+
+def test_history_completeness_rejects_partial_or_truncated_backfill() -> None:
+    assert _history_is_complete({"history_backfill_complete": True})
+    assert not _history_is_complete({"history_backfill_complete": False})
+    assert not _history_is_complete(
+        {"history_backfill_complete": True, "history_has_more": True}
+    )
+
+
+def test_example_history_station_owner_earnings_are_summable() -> None:
     fixture_path = Path(__file__).parent / "fixtures" / "charging_history_sample.json"
     response = json.loads(fixture_path.read_text())
     histories = response["histories"]
 
     assert len(histories) == 5
-    assert _sum_history_energy_kwh(histories) == 99.0
-    assert _sum_owner_earnings(histories) == {"EUR": 39.6}
-    assert {item["provider"] for item in histories} == {"CHARGING_PROVIDER_HUBJECT"}
-    assert histories[0]["station"]["priceInformation"]["pricePerKwh"] == 0.4
+    assert _sum_station_owner_earnings(histories) == {"EUR": 39.6}
+    assert "stationOwnerEarnings" in histories[0]
+    assert histories[0]["stationOwnerEarnings"]["energy"] == 4.8
+
+
+def test_monthly_energy_returns_zero_for_an_empty_month() -> None:
+    assert _monthly_energy_kwh([], datetime(2026, 11, 28, tzinfo=UTC)) == 0

@@ -141,6 +141,7 @@ class ECarUpApi:
     async def async_get_active_charging(
         self, station_id: str, connector_id: str
     ) -> dict[str, Any] | None:
+        """Get details for the active charging session on a connector."""
         response = await self.async_get(
             f"/v1/station/{quote(station_id, safe='')}/connectors/"
             f"{quote(connector_id, safe='')}/active-charging",
