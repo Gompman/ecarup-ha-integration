@@ -51,6 +51,8 @@ def _build_entities(coordinator: ECarUpCoordinator) -> list[Entity]:
         station = data["station"]
         entities.extend(
             [
+                ECarUpEnergyTotalSensor(coordinator, station_id, station),
+                ECarUpRevenueTotalSensor(coordinator, station_id, station),
                 ECarUpMonthlyEnergySensor(coordinator, station_id, station),
                 ECarUpMonthlyEarningsSensor(coordinator, station_id, station),
                 ECarUpLastChargingEnergySensor(coordinator, station_id, station),
@@ -90,6 +92,57 @@ class ECarUpStationEntity(CoordinatorEntity[ECarUpCoordinator], SensorEntity):
     def available(self) -> bool:
         """Unavailable when this station disappeared from the latest response."""
         return super().available and self.station_id in self.coordinator.data
+
+
+class ECarUpEnergyTotalSensor(ECarUpStationEntity):
+    """Cumulative energy from station meters, with charging history as fallback."""
+
+    _attr_translation_key = "energy_total"
+    _attr_native_unit_of_measurement = UnitOfEnergy.KILO_WATT_HOUR
+    _attr_device_class = SensorDeviceClass.ENERGY
+    _attr_state_class = SensorStateClass.TOTAL
+    _attr_suggested_display_precision = 2
+
+    @property
+    def unique_id(self) -> str:
+        return f"{self.station_id}_energy_total"
+
+    @property
+    def native_value(self) -> float | None:
+        data = self.coordinator.data[self.station_id]
+        return _station_total_energy_kwh(
+            data["station"].get("connectors", []), data["history"]
+        )
+
+
+class ECarUpRevenueTotalSensor(ECarUpStationEntity):
+    """Cumulative station-owner earnings from charging history."""
+
+    _attr_translation_key = "revenue_total"
+    _attr_device_class = SensorDeviceClass.MONETARY
+    _attr_state_class = SensorStateClass.TOTAL
+
+    @property
+    def unique_id(self) -> str:
+        return f"{self.station_id}_revenue_total"
+
+    @property
+    def _earnings_by_currency(self) -> dict[str, float]:
+        return _sum_station_owner_earnings(
+            self.coordinator.data[self.station_id]["history"]
+        )
+
+    @property
+    def native_unit_of_measurement(self) -> str | None:
+        currencies = self._earnings_by_currency
+        return next(iter(currencies)) if len(currencies) == 1 else None
+
+    @property
+    def native_value(self) -> float | None:
+        currencies = self._earnings_by_currency
+        if len(currencies) != 1:
+            return None
+        return next(iter(currencies.values()))
 
 
 class ECarUpMonthlyEnergySensor(ECarUpStationEntity):
@@ -354,6 +407,42 @@ def _monthly_energy_kwh(
         return None
     values = [float(item["consumptionKwh"]) for item in current]
     return round(sum(values), 3)
+
+
+def _sum_import_energy_kwh(connectors: list[dict[str, Any]]) -> float | None:
+    """Sum complete connector import counters, which the API reports in Wh."""
+    if not connectors:
+        return None
+    if any(connector.get("activeEnergyImport") is None for connector in connectors):
+        return None
+    return round(
+        sum(float(connector["activeEnergyImport"]) for connector in connectors) / 1000,
+        3,
+    )
+
+
+def _sum_history_energy_kwh(histories: list[dict[str, Any]]) -> float | None:
+    """Sum energy in history entries when every session has a reading."""
+    if not histories:
+        return 0.0
+    if any(item.get("consumptionKwh") is None for item in histories):
+        return None
+    return round(sum(float(item["consumptionKwh"]) for item in histories), 3)
+
+
+def _station_total_energy_kwh(
+    connectors: list[dict[str, Any]], histories: list[dict[str, Any]]
+) -> float | None:
+    """Use the higher complete meter or history total to tolerate meter resets."""
+    totals = [
+        total
+        for total in (
+            _sum_import_energy_kwh(connectors),
+            _sum_history_energy_kwh(histories),
+        )
+        if total is not None
+    ]
+    return max(totals) if totals else None
 
 
 def _monthly_station_earnings(

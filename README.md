@@ -27,6 +27,7 @@ Create an API client using the Client Credentials flow in the [smart-me web port
 
 The integration creates the following entities for each charging station:
 
+- **Total energy** and **Total earnings**: Cumulative totals. Energy uses the higher complete connector meter or charging-history total (to tolerate meter resets); earnings sum station-owner earnings in the API currency.
 - **Energy this month** and **Earnings this month**: Sums of charging sessions whose start time is in the current local calendar month. Earnings combine the station owner's energy, time, and penalty earnings, with the API currency as the unit. Monthly totals remain unavailable until history backfill is complete, and are also unavailable when the history limit truncates results, to avoid presenting a partial amount as a complete monthly total.
 - **Last charging energy** and **Last charging earnings**: Energy and station-owner earnings from the newest charging session. The earnings sensor uses the session's API currency.
 

@@ -1,6 +1,12 @@
 {
   "entity": {
     "sensor": {
+      "energy_total": {
+        "name": "Total energy"
+      },
+      "revenue_total": {
+        "name": "Total earnings"
+      },
       "monthly_energy": {
         "name": "Energy this month"
       },

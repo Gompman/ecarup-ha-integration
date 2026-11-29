@@ -9,6 +9,7 @@ from custom_components.ecarup.sensor import (
     _history_is_complete,
     _latest_charging,
     _monthly_energy_kwh,
+    _station_total_energy_kwh,
     _sum_station_owner_earnings,
 )
 
@@ -82,6 +83,16 @@ def test_owner_earnings_sum_treats_omitted_components_as_zero() -> None:
     assert _sum_station_owner_earnings(
         [{"stationOwnerEarnings": {"currency": "EUR", "energy": 2.75}}]
     ) == {"EUR": 2.75}
+
+
+def test_total_energy_uses_larger_complete_meter_or_history_sum() -> None:
+    histories = [
+        {"consumptionKwh": 4.0},
+        {"consumptionKwh": 3.0},
+    ]
+
+    assert _station_total_energy_kwh([{"activeEnergyImport": 5000}], histories) == 7.0
+    assert _station_total_energy_kwh([{"activeEnergyImport": 9000}], histories) == 9.0
 
 
 def test_history_completeness_rejects_partial_or_truncated_backfill() -> None:
